@@ -1,7 +1,8 @@
 """Main entry point для Polymarket AI."""
 
 from typing import List, Dict, Optional, Tuple, TypedDict
-from datetime import datetime, timedelta
+from datetime import datetime
+from urllib.parse import quote
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -167,37 +168,52 @@ class PolymarketAI:
         self,
         max_total: int = 5_000,
         closed: str = "false",
-        order: str = "createDate",
+        order: str = "createdAt",
         ascending: str = "false",
     ) -> Optional[FetchValidationResult]:
         """
-        Пагінований збір ринків виключно через /events endpoint.
+        Пагінований збір ринків виключно через /events/keyset endpoint.
 
-        /events повертає згруповані події з вкладеним масивом markets.
-        Параметри відповідають полям Gamma API для /events:
+        /events/keyset повертає згруповані події з вкладеним масивом markets,
+        так само як /events, але через стабільну курсорну (keyset) пагінацію
+        замість offset. Дві причини, чому offset-варіант "плавав":
+
+        1. Gamma API повертає щонайбільше 100 подій за сторінку незалежно
+           від запитаного `limit` — перевірка "остання сторінка, якщо
+           event_count < limit" на практиці спрацьовувала одразу після
+           першої ж сторінки, тож пагінація ніколи не йшла далі топ-100
+           найновіших подій. Тепер кінець визначається лише по `next_cursor`.
+        2. Список відсортований за createdAt DESC, а нові ринки (напр.
+           крипто "Up or Down" на 5/15 хв) створюються по кілька штук
+           щохвилини — з offset кожна нова вставка зсуває вже видані
+           сторінки, тож частина ринків губиться або дублюється між
+           запитами. Keyset-курсор прив'язаний до конкретного запису.
+
+        Параметри відповідають полям Gamma API:
           closed=false      — тільки відкриті події
-          order=createDate  — поле сортування (createDate, volume, etc.)
+          order=createdAt   — поле сортування (createdAt, volume, etc.) — саме так зветься поле в Gamma API
           ascending=false   — від новіших до старіших (DESC)
         """
         all_raw: List[Dict] = []
         seen_ids: set = set()
-        offset = 0
+        cursor: Optional[str] = None
         page = 0
 
         while len(all_raw) < max_total:
             endpoint = (
-                f"/events"
+                f"/events/keyset"
                 f"?closed={closed}"
                 f"&order={order}"
                 f"&ascending={ascending}"
                 f"&limit={self.PAGE_SIZE}"
-                f"&offset={offset}"
                 f"&liquidity_num_min=0"
                 f"&volume_num_min=0"
                 f"&show_hidden=true"
             )
+            if cursor:
+                endpoint += f"&after_cursor={quote(cursor, safe='')}"
             logger.debug(
-                f"[Events] page={page+1}, offset={offset}, collected={len(all_raw)}/{max_total}"
+                f"[Events] page={page+1}, collected={len(all_raw)}/{max_total}"
             )
 
             fetched = self.fetcher.fetch_events_as_markets(endpoint)
@@ -206,8 +222,8 @@ class PolymarketAI:
                 logger.debug("[Events] Empty batch — end of data reached")
                 break
 
-            # fetch_events_as_markets повертає (markets, event_count)
-            batch, event_count = fetched
+            # fetch_events_as_markets повертає (markets, event_count, next_cursor)
+            batch, event_count, next_cursor = fetched
 
             new_count = 0
             for m in batch:
@@ -221,12 +237,12 @@ class PolymarketAI:
                 f"[Events] events={event_count}, markets={len(batch)}, new_unique={new_count}"
             )
 
-            # Перевіряємо останню сторінку за кількістю ПОДІЙ (не markets)
-            if event_count < self.PAGE_SIZE:
+            # Останню сторінку визначає сам API через відсутність next_cursor
+            if not next_cursor or event_count == 0:
                 logger.debug("[Events] Last page reached")
                 break
 
-            offset += self.PAGE_SIZE
+            cursor = next_cursor
             page += 1
 
         if not all_raw:
@@ -277,21 +293,19 @@ class PolymarketAI:
 
 def main():
     """Запуск збору ринків з фокусом на короткострокові події та AI аналіз."""
-    from datetime import datetime
-
     if not DEBUG_MODE:
         logger.debug("Run with DEBUG_MODE=true for detailed logs")
     
     # Ініціалізуємо AI Аналітика (читаємо з змінної середовища)
-    AI_KEY = os.getenv("OPENAI_API_KEY", "")
-    
+    AI_KEY = os.getenv("GROQ_API_KEY", "")
+
     if not AI_KEY:
-        logger.warning("⚠️  OPENAI_API_KEY не встановлено. AI аналіз буде пропущено.")
-        logger.warning("Встанови змінну: export OPENAI_API_KEY='sk-...'")
+        logger.warning("⚠️  GROQ_API_KEY не встановлено. AI аналіз буде пропущено.")
+        logger.warning("Встанови змінну: export GROQ_API_KEY='gsk_...'")
         analyzer = None
     else:
         try:
-            analyzer = MarketAIAnalyzer(api_key=AI_KEY, model="gpt-4o-mini")
+            analyzer = MarketAIAnalyzer(api_key=AI_KEY, model="llama-3.3-70b-versatile")
             logger.debug("✅ AI Аналітика ініціалізована успішно")
         except Exception as e:
             logger.error(f"❌ Помилка при ініціалізації AI: {str(e)}")
@@ -301,14 +315,14 @@ def main():
         logger.debug("Fetching markets...")
 
         # Єдиний пагінований збір через /events.
-        # closed=false     — тільки відкриті події
-        # order=createDate — сортування за датою створення (нові нішеві ринки першими)
-        # ascending=false  — від новіших до старіших (DESC)
-        logger.debug("🌐 Запускаємо збір через /events (createDate DESC, до 5 000 подій)...")
+        # closed=false    — тільки відкриті події
+        # order=createdAt — сортування за датою створення (нові нішеві ринки першими)
+        # ascending=false — від новіших до старіших (DESC)
+        logger.debug("🌐 Запускаємо збір через /events (createdAt DESC, до 5 000 подій)...")
         result = pm_ai.fetch_all_events_paginated(
             max_total=5_000,
             closed="false",
-            order="createDate",
+            order="createdAt",
             ascending="false",
         )
 

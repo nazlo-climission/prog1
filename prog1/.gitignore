@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.idea/
+.DS_Store
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Веб-версія: локальний список спостереження — персональні дані користувача,
+# не має потрапляти в git
+polymarket_ai/webapp/watchlist.json

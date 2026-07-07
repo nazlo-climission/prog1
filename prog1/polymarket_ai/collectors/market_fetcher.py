@@ -62,11 +62,14 @@ class MarketFetcher:
     
     def fetch_events_as_markets(self, endpoint: str = "/events") -> Optional[tuple]:
         """
-        Отримати ринки через endpoint /events.
+        Отримати ринки через endpoint /events або /events/keyset.
 
-        Повертає кортеж (normalized_markets, event_count) де event_count —
-        кількість event-об'єктів на сторінці (для коректного визначення
-        останньої сторінки пагінації).
+        Повертає кортеж (normalized_markets, event_count, next_cursor) де:
+          - event_count — кількість event-об'єктів на сторінці (для коректного
+            визначення останньої сторінки при offset-пагінації);
+          - next_cursor — курсор для keyset-пагінації (/events/keyset), або
+            None, якщо відповідь його не містить (напр. звичайний /events)
+            чи це остання сторінка.
 
         Дата події (endDate/end_date) з батьківського event-об'єкту
         копіюється в кожен дочірній market, якщо там її нема —
@@ -81,8 +84,10 @@ class MarketFetcher:
 
         if isinstance(raw_data, list):
             events = raw_data
+            next_cursor = None
         elif isinstance(raw_data, dict):
             events = raw_data.get("events", [])
+            next_cursor = raw_data.get("next_cursor")
         else:
             logger.error(f"Unexpected events response format: {type(raw_data)}")
             return None
@@ -112,7 +117,7 @@ class MarketFetcher:
 
         normalized_markets = self.normalizer.normalize_batch(raw_markets)
         logger.debug(f"Normalized {len(normalized_markets)} event-markets")
-        return normalized_markets, event_count
+        return normalized_markets, event_count, next_cursor
 
     def fetch_market_by_id(self, market_id: str) -> Optional[Dict]:
         """

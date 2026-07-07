@@ -12,20 +12,24 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+class AIAnalysisError(Exception):
+    """Помилка виклику AI API з людинозрозумілим поясненням причини."""
+
+
 class MarketAIAnalyzer:
     """Аналізатор ринків, що використовує LLM та математичне очікування."""
 
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini"):
+    def __init__(self, api_key: str, model: str = "llama-3.3-70b-versatile"):
         """
         Ініціалізація аналітика.
-        
+
         Args:
-            api_key: Ключ до OpenAI API (або іншого провайдера)
+            api_key: Ключ до Groq API
             model: Назва моделі
         """
         self.api_key = api_key
         self.model = model
-        self.api_url = "https://api.openai.com/v1/chat/completions"
+        self.api_url = "https://api.groq.com/openai/v1/chat/completions"
         logger.debug(f"MarketAIAnalyzer initialized with model: {model}")
 
     def generate_trading_signal(self, market: Dict, context_news: str = "No recent news provided.") -> Optional[Dict]:
@@ -37,7 +41,11 @@ class MarketAIAnalyzer:
             context_news: Контекст новин для аналізу
             
         Returns:
-            Dict з сигналом торгівлі або None
+            Dict з сигналом торгівлі, або None якщо ринок вже фактично вирішений
+
+        Raises:
+            AIAnalysisError: якщо запит до Groq впав (auth/rate-limit/мережа/парсинг) —
+                повідомлення вже сформульоване для показу користувачу.
         """
         title = market.get("title", "N/A")
         end_date = market.get("end_date", "N/A")
@@ -102,31 +110,42 @@ class MarketAIAnalyzer:
             "temperature": 0.2  # Низька температура для точніших розрахунків
         }
 
+        logger.debug(f"Sending request to Groq API for market: {title[:50]}...")
         try:
-            logger.debug(f"Sending request to OpenAI API for market: {title[:50]}...")
             response = requests.post(self.api_url, headers=headers, json=data, timeout=15)
-            
-            if response.status_code == 200:
-                result_json = response.json()["choices"][0]["message"]["content"]
-                analysis = json.loads(result_json)
-                logger.debug(f"AI analysis complete: signal={analysis.get('signal')}")
-                return analysis
-            else:
-                logger.error(f"API Error: status code {response.status_code}")
-                if response.status_code == 401:
-                    logger.error("Authentication failed. Check your API key.")
-                elif response.status_code == 429:
-                    logger.error("Rate limit exceeded. Try again later.")
-                return None
-        except requests.exceptions.Timeout:
+        except requests.exceptions.Timeout as e:
             logger.error("API request timeout")
-            return None
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse JSON response: {str(e)}")
-            return None
-        except Exception as e:
-            logger.error(f"Error during AI analysis: {str(e)}")
-            return None
+            raise AIAnalysisError("Таймаут запиту до Groq (15с) — спробуй ще раз.") from e
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Network error calling Groq: {e}")
+            raise AIAnalysisError(f"Мережева помилка запиту до Groq: {e}") from e
+
+        if response.status_code != 200:
+            logger.error(f"API Error: status code {response.status_code}: {response.text[:300]}")
+            if response.status_code == 401:
+                raise AIAnalysisError(
+                    "Groq відхилив ключ (401 Unauthorized) — перевір ключ у Налаштуваннях "
+                    "(⚙) або змінну GROQ_API_KEY на сервері. Ключ можна створити на "
+                    "console.groq.com/keys."
+                )
+            if response.status_code == 429:
+                raise AIAnalysisError(
+                    "Groq: перевищено ліміт безкоштовного тіру (429 — RPM/RPD/TPM) — "
+                    "спробуй трохи пізніше."
+                )
+            raise AIAnalysisError(
+                f"Groq API повернув помилку {response.status_code}: {response.text[:300]}"
+            )
+
+        try:
+            result_json = response.json()["choices"][0]["message"]["content"]
+            analysis = json.loads(result_json)
+        except (KeyError, IndexError, json.JSONDecodeError) as e:
+            logger.error(f"Failed to parse AI response: {e}")
+            raise AIAnalysisError(f"Не вдалося розпарсити відповідь AI: {e}") from e
+
+        logger.debug(f"AI analysis complete: signal={analysis.get('signal')}")
+        return analysis
 
     def analyze_batch(self, markets: list, context_news: str = "") -> list:
         """
