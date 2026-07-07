@@ -1,0 +1,7 @@
+# Polymarket AI - Production Dependencies
+
+# HTTP requests library
+requests>=2.31.0
+
+# Optional: для посилення функціональності
+python-dotenv>=1.0.0  # для завантаження змінних з .env файлу
